@@ -6,6 +6,7 @@
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/ringbuf.h"
@@ -15,18 +16,22 @@
 
 static const char *TAG = "audio_out";
 
-/* About 186 ms of 44.1 kHz stereo, in internal RAM: there is no PSRAM on
- * this module. 16 KB was too little both ways - a phone that stops sending
- * for a moment empties it, and then sends what it owes in one burst that a
- * ring half full again could not take: on the bench, a walk behind a wall
- * left as much refused as ran dry. With a phone playing 96 KB was free and
- * the largest block 51 KB, so the extra 16 KB is affordable. */
-#define AUDIO_RING_SIZE (32U * 1024U)
-/* Half the ring before the writer starts: about 93 ms to ride out a gap in
- * what the phone sends, and as much room left above it for the burst after
- * it. A quarter of 16 KB - 23 ms - ran dry every ten seconds or so on a
- * user's phone, each time a hole of silence the host's DAC clicked on. */
-#define AUDIO_PREFETCH (AUDIO_RING_SIZE / 2U)
+/* About 0.7 s of 44.1 kHz stereo, in the WROVER's PSRAM: the room the writer
+ * leaves above its prefetch, so the phone's bursts have somewhere to go. A
+ * phone that stops sending for a moment empties the prefetch, and then sends
+ * what it owes in one burst that a ring half full again could not take: on
+ * the bench, a walk behind a wall left as much refused as ran dry, and the
+ * largest block was 51 KB - so the headroom above the prefetch passes 51 KB
+ * and nothing is refused. Internal RAM held the ring to 32 KB; the WROVER's
+ * PSRAM does not. */
+#define AUDIO_RING_SIZE (128U * 1024U)
+/* About 186 ms, before the writer starts: the ride-out for a gap in what the
+ * phone sends. It was 16 KB - 93 ms, the most 32 KB of internal RAM allowed -
+ * but a walk behind a wall ran it dry, so on the WROVER's PSRAM it is doubled;
+ * the headroom above it (96 KB) still passes the largest phone burst (51 KB),
+ * so nothing is refused. A smaller prefetch ran dry on a user's phone - 23 ms
+ * was a hole of silence the host's DAC clicked on every ten seconds or so. */
+#define AUDIO_PREFETCH (32U * 1024U)
 /* One DMA descriptor's worth per write, so the writer never holds more than
  * it can hand over at once. */
 #define AUDIO_CHUNK 960U
@@ -261,7 +266,8 @@ esp_err_t audio_out_claim(void)
     esp_err_t err = ESP_OK;
     if (!s_claimed) {
         if (s_ring == NULL) {
-            s_ring = xRingbufferCreate(AUDIO_RING_SIZE, RINGBUF_TYPE_BYTEBUF);
+            s_ring = xRingbufferCreateWithCaps(AUDIO_RING_SIZE, RINGBUF_TYPE_BYTEBUF,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (s_ring == NULL) err = ESP_ERR_NO_MEM;
         }
         if (err == ESP_OK && s_writer == NULL &&

@@ -6,15 +6,20 @@
 
 #include "audio_out.h"
 #include "esp_a2dp_api.h"
+#include "esp_aac_dec.h"
+#include "esp_audio_dec.h"
 #include "esp_avrc_api.h"
 #include "esp_bt_defs.h"
 #include "esp_check.h"
 #include "esp_gap_bt_api.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_sbc_dec.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 static const char *TAG = "a2dp_sink";
 
@@ -24,11 +29,11 @@ static const char *TAG = "a2dp_sink";
     (ESP_AVRC_MD_ATTR_TITLE | ESP_AVRC_MD_ATTR_ARTIST | ESP_AVRC_MD_ATTR_ALBUM |                  \
      ESP_AVRC_MD_ATTR_GENRE | ESP_AVRC_MD_ATTR_PLAYING_TIME | ESP_AVRC_MD_ATTR_TRACK_NUM |         \
      ESP_AVRC_MD_ATTR_COVER_ART)
-/* The most cover the module keeps: this chip has no PSRAM, and the linked
- * thumbnail a phone hands out is a 200x200 JPEG - 7 to 48 KB from Yandex
- * Music. A cover that would not fit is abandoned, and the track shows
- * without one. */
-#define A2DP_COVER_MAX (48U * 1024U)
+/* The most cover the module keeps: 256 KB of the WROVER's PSRAM - enough for
+ * a full-size picture, not just the 200x200 thumbnail a phone links (7 to
+ * 48 KB from Yandex Music). A cover that would not fit is abandoned, and
+ * the track shows without one. */
+#define A2DP_COVER_MAX (256U * 1024U)
 /* The picture is kept in pieces of this size, none of them next to another.
  * One buffer grown with realloc wanted the whole cover in one block, and a
  * second copy while it moved: after a few minutes of a phone playing the
@@ -356,15 +361,19 @@ static void a2dp_piece_put(uint8_t *piece, uint32_t at, uint8_t value)
     *word = (*word & ~(0xFFU << shift)) | ((uint32_t)value << shift);
 }
 
-/* IRAM first. ESP32's internal memory has some 30 KB that can be accessed
- * only as words, so malloc never hands it out and the Bluetooth stack never
- * touches it - while the byte-wide heap the stack lives in was down to 31 KB
- * free in 14 KB pieces after an evening of reconnects, and a 23 KB cover
- * found no room past 16 KB (bench, 2026-11-20). */
+/* PSRAM first: the cover is the module's biggest blob, and the WROVER has
+ * 4 MB to put it in, so it never touches the byte heap the Bluetooth stack
+ * lives in (which was down to 31 KB free in 14 KB pieces after an evening of
+ * reconnects, and a 23 KB cover found no room past 16 KB, bench 2026-11-20).
+ * Then IRAM - ESP32's internal memory has some 30 KB that can be accessed
+ * only as words, so malloc never hands it out and the stack never touches it
+ * - and finally the byte heap. */
 static uint8_t *a2dp_piece_alloc(void)
 {
-    uint8_t *piece = heap_caps_malloc(A2DP_COVER_STEP, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
-    return piece != NULL ? piece : malloc(A2DP_COVER_STEP);
+    uint8_t *piece = heap_caps_malloc(A2DP_COVER_STEP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (piece == NULL) piece = heap_caps_malloc(A2DP_COVER_STEP, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+    if (piece == NULL) piece = malloc(A2DP_COVER_STEP);
+    return piece;
 }
 
 static jbt_image_t a2dp_cover_kind(void)
@@ -598,6 +607,330 @@ void a2dp_sink_retell(void)
     a2dp_request_metadata();
 }
 
+/* The undecoded stream: the stack takes the phone's AAC (or SBC) frames as
+ * it receives them and hands them over, this task takes them on its own
+ * schedule and turns them into PCM for audio_out. The queue is the
+ * hand-off; the decoder is opened when the negotiation says what to decode,
+ * and closes with the stream. */
+#define A2DP_RAW_Q_DEPTH 24
+#define A2DP_DEC_TASK_STACK 4096
+#define A2DP_DEC_TASK_PRIO (tskIDLE_PRIORITY + 5)
+
+static QueueHandle_t s_raw_q;
+static TaskHandle_t s_dec_task;
+static SemaphoreHandle_t s_raw_mux;
+static bool s_raw_started;
+static esp_audio_dec_handle_t s_dec_hdl;
+static bool s_dec_opened;
+
+static uint32_t a2dp_mcc_get_sample_rate(const esp_a2d_mcc_t *mcc)
+{
+    if (mcc->type == ESP_A2D_MCT_SBC) {
+        const uint8_t freq = mcc->cie.sbc_info.samp_freq;
+        if (freq & ESP_A2D_SBC_CIE_SF_48K) return 48000U;
+        if (freq & ESP_A2D_SBC_CIE_SF_44K) return 44100U;
+        if (freq & ESP_A2D_SBC_CIE_SF_32K) return 32000U;
+        if (freq & ESP_A2D_SBC_CIE_SF_16K) return 16000U;
+        return 44100U;
+    }
+    if (mcc->type == ESP_A2D_MCT_M24) {
+        const uint8_t sf2 = mcc->cie.m24_info.samp_freq2;
+        const uint8_t sf1 = mcc->cie.m24_info.samp_freq1;
+        if (sf2 & ESP_A2D_M24_CIE_SF2_96K) return 96000U;
+        if (sf2 & ESP_A2D_M24_CIE_SF2_88K) return 88200U;
+        if (sf2 & ESP_A2D_M24_CIE_SF2_64K) return 64000U;
+        if (sf2 & ESP_A2D_M24_CIE_SF2_48K) return 48000U;
+        if (sf1 & ESP_A2D_M24_CIE_SF1_44K) return 44100U;
+        if (sf1 & ESP_A2D_M24_CIE_SF1_32K) return 32000U;
+        if (sf1 & ESP_A2D_M24_CIE_SF1_24K) return 24000U;
+        if (sf1 & ESP_A2D_M24_CIE_SF1_22K) return 22050U;
+        if (sf1 & ESP_A2D_M24_CIE_SF1_16K) return 16000U;
+        if (sf1 & ESP_A2D_M24_CIE_SF1_12K) return 12000U;
+        if (sf1 & ESP_A2D_M24_CIE_SF1_11K) return 11025U;
+        if (sf1 & ESP_A2D_M24_CIE_SF1_8K) return 8000U;
+        return 44100U;
+    }
+    return 44100U;
+}
+
+static uint8_t a2dp_mcc_get_channels(const esp_a2d_mcc_t *mcc)
+{
+    if (mcc->type == ESP_A2D_MCT_SBC) {
+        return (mcc->cie.sbc_info.ch_mode & ESP_A2D_SBC_CIE_CH_MODE_MONO) != 0U ? 1U : 2U;
+    }
+    if (mcc->type == ESP_A2D_MCT_M24) {
+        return (mcc->cie.m24_info.ch & ESP_A2D_M24_CIE_CH_1) != 0U ? 1U : 2U;
+    }
+    return 2U;
+}
+
+static void a2dp_decoder_close(void)
+{
+    if (!s_dec_opened) return;
+    esp_audio_dec_close(s_dec_hdl);
+    s_dec_hdl = NULL;
+    s_dec_opened = false;
+}
+
+/* What the negotiation settled on, opened as a decoder. AAC comes raw, no
+ * ADTS header, the way A2DP carries it, so the decoder is told the rate
+ * and the channels from the CIE; SBC needs only its mode and the channel
+ * count. */
+static void a2dp_audio_decoder_apply_mcc(const esp_a2d_mcc_t *mcc)
+{
+    if (mcc->type != ESP_A2D_MCT_SBC && mcc->type != ESP_A2D_MCT_M24) {
+        ESP_LOGW(TAG, "codec %d is not one we decode", mcc->type);
+        return;
+    }
+    /* Under the same lock the decode holds: the old handle is closed and
+     * the new one opened while no decode can be in a hand of either. */
+    if (s_raw_mux != NULL && xSemaphoreTake(s_raw_mux, portMAX_DELAY) != pdTRUE) {
+        return;
+    }
+    a2dp_decoder_close();
+
+    esp_audio_dec_cfg_t dec_cfg;
+    if (mcc->type == ESP_A2D_MCT_SBC) {
+        esp_sbc_dec_cfg_t sbc_cfg = ESP_SBC_DEC_CONFIG_DEFAULT();
+        sbc_cfg.ch_num = a2dp_mcc_get_channels(mcc);
+        dec_cfg.type = ESP_AUDIO_TYPE_SBC;
+        dec_cfg.cfg = &sbc_cfg;
+        dec_cfg.cfg_sz = sizeof(sbc_cfg);
+        esp_sbc_dec_register();
+    } else {
+        const esp_a2d_cie_m24_t *m24 = &mcc->cie.m24_info;
+        esp_aac_dec_cfg_t aac_cfg = ESP_AAC_DEC_CONFIG_DEFAULT();
+        aac_cfg.sample_rate = (int32_t)a2dp_mcc_get_sample_rate(mcc);
+        aac_cfg.channel = a2dp_mcc_get_channels(mcc);
+        aac_cfg.no_adts_header = true;
+        aac_cfg.aac_plus_enable = (m24->obj_type & (ESP_A2D_M24_CIE_OBJ_TYPE_4_HE_AAC |
+                                                     ESP_A2D_M24_CIE_OBJ_TYPE_4_HE_AAC_V2)) != 0U;
+        dec_cfg.type = ESP_AUDIO_TYPE_AAC;
+        dec_cfg.cfg = &aac_cfg;
+        dec_cfg.cfg_sz = sizeof(aac_cfg);
+        esp_aac_dec_register();
+    }
+
+    esp_audio_dec_handle_t hdl = NULL;
+    if (esp_audio_dec_open(&dec_cfg, &hdl) != ESP_AUDIO_ERR_OK) {
+        ESP_LOGE(TAG, "the %d decoder would not open", mcc->type);
+        return;
+    }
+    s_dec_hdl = hdl;
+    s_dec_opened = true;
+    ESP_LOGI(TAG, "decoder open, %u Hz, %u ch", a2dp_mcc_get_sample_rate(mcc),
+             a2dp_mcc_get_channels(mcc));
+    if (s_raw_mux != NULL) xSemaphoreGive(s_raw_mux);
+}
+
+static void a2dp_raw_audio_task(void *arg)
+{
+    (void)arg;
+    esp_a2d_audio_buff_t *audio_buf;
+    uint32_t max_out_size = 4096U;
+    uint8_t *out_buf = malloc(max_out_size);
+    if (out_buf == NULL) {
+        ESP_LOGE(TAG, "no room for the decoder's output");
+        s_dec_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    for (;;) {
+        xQueueReceive(s_raw_q, &audio_buf, portMAX_DELAY);
+        /* A null is the stop: the queue is being taken, and this is how the
+         * task gets woken from the wait to go out and free its buffers. */
+        if (audio_buf == NULL) break;
+        /* The decoder goes under the same lock the flush and the stop take:
+         * closed under it, it cannot be in a hand the decode holds. */
+        if (xSemaphoreTake(s_raw_mux, portMAX_DELAY) != pdTRUE) {
+            esp_a2d_audio_buff_free(audio_buf);
+            continue;
+        }
+        if (s_dec_opened) {
+            esp_audio_dec_in_raw_t in_raw = {.buffer = audio_buf->data, .len = audio_buf->data_len};
+            esp_audio_dec_out_frame_t out_frame = {.buffer = out_buf, .len = max_out_size};
+
+            while (in_raw.len > 0U) {
+                const esp_audio_err_t dec_ret = esp_audio_dec_process(s_dec_hdl, &in_raw, &out_frame);
+                if (dec_ret != ESP_AUDIO_ERR_OK && dec_ret != ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
+                    ESP_LOGW(TAG, "decode failed: %d", dec_ret);
+                    break;
+                }
+                if (dec_ret == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
+                    uint8_t *grown = realloc(out_buf, (size_t)out_frame.needed_size);
+                    if (grown == NULL) break;
+                    max_out_size = out_frame.needed_size;
+                    out_buf = grown;
+                    out_frame.buffer = grown;
+                    out_frame.len = max_out_size;
+                    continue;
+                }
+                if (out_frame.decoded_size > 0U) {
+                    (void)audio_out_write(out_frame.buffer, out_frame.decoded_size);
+                }
+                in_raw.buffer += in_raw.consumed;
+                in_raw.len -= in_raw.consumed;
+            }
+        }
+        xSemaphoreGive(s_raw_mux);
+        esp_a2d_audio_buff_free(audio_buf);
+    }
+
+    free(out_buf);
+    s_dec_task = NULL;
+    vTaskDelete(NULL);
+}
+
+/* The queue and the task live for the stream: born on the start, drained on
+ * the suspend, gone with the profile. */
+static void a2dp_postproc_start(void)
+{
+    if (s_raw_mux == NULL) {
+        s_raw_mux = xSemaphoreCreateMutex();
+        if (s_raw_mux == NULL) return;
+    }
+    if (xSemaphoreTake(s_raw_mux, portMAX_DELAY) != pdTRUE) return;
+    /* A previous stop's task, still on its way out, must be gone: it writes
+     * the handle clear, and the new one would overwrite it. */
+    for (int i = 0; i < 50 && s_dec_task != NULL; ++i) vTaskDelay(pdMS_TO_TICKS(10));
+    if (s_dec_task != NULL) {
+        xSemaphoreGive(s_raw_mux);
+        ESP_LOGE(TAG, "the old decode task is still out");
+        return;
+    }
+    if (s_raw_started) {
+        xSemaphoreGive(s_raw_mux);
+        return;
+    }
+    s_raw_q = xQueueCreate(A2DP_RAW_Q_DEPTH, sizeof(esp_a2d_audio_buff_t *));
+    if (s_raw_q == NULL ||
+        xTaskCreate(a2dp_raw_audio_task, "a2dp_dec", A2DP_DEC_TASK_STACK, NULL,
+                    A2DP_DEC_TASK_PRIO, &s_dec_task) != pdPASS) {
+        if (s_raw_q != NULL) vQueueDelete(s_raw_q);
+        s_raw_q = NULL;
+        s_dec_task = NULL;
+        xSemaphoreGive(s_raw_mux);
+        ESP_LOGE(TAG, "the decode task would not start");
+        return;
+    }
+    s_raw_started = true;
+    xSemaphoreGive(s_raw_mux);
+    ESP_LOGI(TAG, "decode task up");
+}
+
+static void a2dp_postproc_flush(void)
+{
+    if (s_raw_mux == NULL) return;
+    if (xSemaphoreTake(s_raw_mux, portMAX_DELAY) != pdTRUE) return;
+    esp_a2d_audio_buff_t *audio_buf;
+    if (s_raw_q != NULL) {
+        while (xQueueReceive(s_raw_q, &audio_buf, 0) == pdTRUE) {
+            esp_a2d_audio_buff_free(audio_buf);
+        }
+    }
+    a2dp_decoder_close();
+    xSemaphoreGive(s_raw_mux);
+}
+
+static void a2dp_postproc_stop(void)
+{
+    if (s_raw_mux == NULL) return;
+    if (xSemaphoreTake(s_raw_mux, portMAX_DELAY) != pdTRUE) return;
+    esp_a2d_audio_buff_t *audio_buf;
+    if (s_raw_q != NULL) {
+        while (xQueueReceive(s_raw_q, &audio_buf, 0) == pdTRUE) {
+            esp_a2d_audio_buff_free(audio_buf);
+        }
+        /* The queue is drained, so the stop always fits: it is how the task,
+         * blocked on the wait, learns the profile is gone. */
+        esp_a2d_audio_buff_t *sentinel = NULL;
+        (void)xQueueSend(s_raw_q, &sentinel, 0);
+    }
+    a2dp_decoder_close();
+    s_raw_started = false;
+    xSemaphoreGive(s_raw_mux);
+    for (int i = 0; i < 100 && s_dec_task != NULL; ++i) vTaskDelay(pdMS_TO_TICKS(10));
+    if (s_dec_task != NULL) ESP_LOGW(TAG, "the decode task is still out");
+    if (s_raw_q != NULL) {
+        vQueueDelete(s_raw_q);
+        s_raw_q = NULL;
+    }
+}
+
+/* What the phone may pick, in the order it will pick them: AAC first, SBC
+ * to fall back on. The stack keeps an SBC capability under both ids until
+ * told otherwise, which is why the AAC may take the first one. */
+static void a2dp_register_sink_seps(void)
+{
+    esp_a2d_mcc_t mcc_aac = {0};
+    mcc_aac.type = ESP_A2D_MCT_M24;
+    mcc_aac.cie.m24_info.drc = ESP_A2D_M24_CIE_DRC_NS;
+    mcc_aac.cie.m24_info.obj_type = ESP_A2D_M24_CIE_OBJ_TYPE_2_AAC_LC |
+                                    ESP_A2D_M24_CIE_OBJ_TYPE_4_AAC_LC |
+                                    ESP_A2D_M24_CIE_OBJ_TYPE_4_HE_AAC |
+                                    ESP_A2D_M24_CIE_OBJ_TYPE_4_HE_AAC_V2;
+    mcc_aac.cie.m24_info.samp_freq1 = ESP_A2D_M24_CIE_SF1_8K |
+                                      ESP_A2D_M24_CIE_SF1_11K |
+                                      ESP_A2D_M24_CIE_SF1_12K |
+                                      ESP_A2D_M24_CIE_SF1_16K |
+                                      ESP_A2D_M24_CIE_SF1_22K |
+                                      ESP_A2D_M24_CIE_SF1_24K |
+                                      ESP_A2D_M24_CIE_SF1_32K |
+                                      ESP_A2D_M24_CIE_SF1_44K;
+    mcc_aac.cie.m24_info.samp_freq2 = ESP_A2D_M24_CIE_SF2_48K |
+                                      ESP_A2D_M24_CIE_SF2_64K |
+                                      ESP_A2D_M24_CIE_SF2_88K |
+                                      ESP_A2D_M24_CIE_SF2_96K;
+    mcc_aac.cie.m24_info.ch = ESP_A2D_M24_CIE_CH_1 | ESP_A2D_M24_CIE_CH_2;
+    mcc_aac.cie.m24_info.vbr = ESP_A2D_M24_CIE_VBR_SUPPORT;
+    mcc_aac.cie.m24_info.br1 = 0x7F & ESP_A2D_M24_CIE_BR1_MSK;
+    mcc_aac.cie.m24_info.br2 = 0xFF & ESP_A2D_M24_CIE_BR2_MSK;
+    mcc_aac.cie.m24_info.br3 = 0xFF & ESP_A2D_M24_CIE_BR3_MSK;
+    if (esp_a2d_sink_register_stream_endpoint(0, &mcc_aac) != ESP_OK) {
+        ESP_LOGW(TAG, "the AAC endpoint was refused");
+    }
+
+    esp_a2d_mcc_t mcc_sbc = {0};
+    mcc_sbc.type = ESP_A2D_MCT_SBC;
+    mcc_sbc.cie.sbc_info.samp_freq = ESP_A2D_SBC_CIE_SF_16K |
+                                     ESP_A2D_SBC_CIE_SF_32K |
+                                     ESP_A2D_SBC_CIE_SF_44K |
+                                     ESP_A2D_SBC_CIE_SF_48K;
+    mcc_sbc.cie.sbc_info.ch_mode = ESP_A2D_SBC_CIE_CH_MODE_MONO |
+                                   ESP_A2D_SBC_CIE_CH_MODE_DUAL_CHANNEL |
+                                   ESP_A2D_SBC_CIE_CH_MODE_STEREO |
+                                   ESP_A2D_SBC_CIE_CH_MODE_JOINT_STEREO;
+    mcc_sbc.cie.sbc_info.block_len = ESP_A2D_SBC_CIE_BLOCK_LEN_4 |
+                                     ESP_A2D_SBC_CIE_BLOCK_LEN_8 |
+                                     ESP_A2D_SBC_CIE_BLOCK_LEN_12 |
+                                     ESP_A2D_SBC_CIE_BLOCK_LEN_16;
+    mcc_sbc.cie.sbc_info.num_subbands = ESP_A2D_SBC_CIE_NUM_SUBBANDS_4 |
+                                        ESP_A2D_SBC_CIE_NUM_SUBBANDS_8;
+    mcc_sbc.cie.sbc_info.alloc_mthd = ESP_A2D_SBC_CIE_ALLOC_MTHD_SNR |
+                                      ESP_A2D_SBC_CIE_ALLOC_MTHD_LOUDNESS;
+    mcc_sbc.cie.sbc_info.min_bitpool = 2;
+    mcc_sbc.cie.sbc_info.max_bitpool = 250;
+    if (esp_a2d_sink_register_stream_endpoint(1, &mcc_sbc) != ESP_OK) {
+        ESP_LOGW(TAG, "the SBC endpoint was refused");
+    }
+}
+
+/* The stack's side of the hand-off: undecoded frames, on its schedule.
+ * Dropped when the queue is full - a full queue is the decoder behind, and
+ * the decoder behind is a stream that is ending anyway. */
+static void a2dp_audio_data_callback(esp_a2d_conn_hdl_t conn_hdl, esp_a2d_audio_buff_t *audio_buf)
+{
+    (void)conn_hdl;
+    if (audio_buf == NULL || audio_buf->data == NULL || audio_buf->data_len == 0U) {
+        if (audio_buf != NULL) esp_a2d_audio_buff_free(audio_buf);
+        return;
+    }
+    if (!s_raw_started || xQueueSend(s_raw_q, &audio_buf, 0) != pdTRUE) {
+        esp_a2d_audio_buff_free(audio_buf);
+    }
+}
+
 static void a2dp_gap_callback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
 {
     switch (event) {
@@ -648,6 +981,7 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
             a2dp_note_playing(false);
         } else if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
             audio_out_stream(false);
+            a2dp_postproc_flush();
             a2dp_note_playing(false);
             memset(s_peer, 0, sizeof(s_peer));
             s_cover_channel = false;
@@ -663,7 +997,12 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
     }
     case ESP_A2D_AUDIO_STATE_EVT: {
         const bool started = param->audio_stat.state == ESP_A2D_AUDIO_STATE_STARTED;
-        if (started) s_streamed = true;
+        if (started) {
+            s_streamed = true;
+            a2dp_postproc_start();
+        } else {
+            a2dp_postproc_flush();
+        }
         audio_out_stream(started);
         /* The memory beside it, because the audio ring is the one buffer here
          * worth growing and there is no PSRAM to grow it into: this is the
@@ -697,27 +1036,25 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
     }
     case ESP_A2D_AUDIO_CFG_EVT: {
         const esp_a2d_mcc_t *mcc = &param->audio_cfg.mcc;
-        uint32_t rate = 44100U;
-        uint8_t channels = 2U;
-        jbt_codec_t codec = JBT_CODEC_SBC;
-        if (mcc->type == ESP_A2D_MCT_SBC) {
-            const uint8_t freq = mcc->cie.sbc_info.samp_freq;
-            if (freq & ESP_A2D_SBC_CIE_SF_48K) rate = 48000U;
-            else if (freq & ESP_A2D_SBC_CIE_SF_44K) rate = 44100U;
-            else if (freq & ESP_A2D_SBC_CIE_SF_32K) rate = 32000U;
-            else if (freq & ESP_A2D_SBC_CIE_SF_16K) rate = 16000U;
-            if (mcc->cie.sbc_info.ch_mode & ESP_A2D_SBC_CIE_CH_MODE_MONO) channels = 1U;
-        } else {
-            codec = JBT_CODEC_AAC;
-        }
+        const uint32_t rate = a2dp_mcc_get_sample_rate(mcc);
+        const uint8_t channels = a2dp_mcc_get_channels(mcc);
+        const jbt_codec_t codec = (mcc->type == ESP_A2D_MCT_SBC) ? JBT_CODEC_SBC : JBT_CODEC_AAC;
         (void)audio_out_set_format(rate, channels);
         ESP_LOGI(TAG, "codec %d, %u Hz, %u ch", mcc->type, (unsigned)rate, channels);
         if (s_listener.audio_format != NULL) s_listener.audio_format(codec, rate);
+        a2dp_audio_decoder_apply_mcc(mcc);
         break;
     }
     case ESP_A2D_PROF_STATE_EVT:
+        if (param->a2d_prof_stat.init_state == ESP_A2D_INIT_SUCCESS) a2dp_register_sink_seps();
         if (s_listener.profile != NULL) {
             s_listener.profile(param->a2d_prof_stat.init_state == ESP_A2D_INIT_SUCCESS);
+        }
+        break;
+    case ESP_A2D_SEP_REG_STATE_EVT:
+        if (param->a2d_sep_reg_stat.reg_state != ESP_A2D_SEP_REG_SUCCESS) {
+            ESP_LOGW(TAG, "endpoint %d refused: %d", param->a2d_sep_reg_stat.seid,
+                     param->a2d_sep_reg_stat.reg_state);
         }
         break;
     case ESP_A2D_SNK_PSC_CFG_EVT:
@@ -728,11 +1065,6 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
         ESP_LOGD(TAG, "a2dp event %d", event);
         break;
     }
-}
-
-static void a2dp_data_callback(const uint8_t *data, uint32_t length)
-{
-    (void)audio_out_write(data, length);
 }
 
 static void a2dp_ct_callback(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *param)
@@ -924,7 +1256,8 @@ esp_err_t a2dp_sink_start(const a2dp_sink_listener_t *listener)
     ESP_RETURN_ON_ERROR(esp_avrc_tg_set_rn_evt_cap(&capabilities), TAG, "avrc tg cap");
 
     ESP_RETURN_ON_ERROR(esp_a2d_register_callback(a2dp_callback), TAG, "a2dp cb");
-    ESP_RETURN_ON_ERROR(esp_a2d_sink_register_data_callback(a2dp_data_callback), TAG, "a2dp data cb");
+    ESP_RETURN_ON_ERROR(esp_a2d_sink_register_audio_data_callback(a2dp_audio_data_callback),
+                        TAG, "a2dp data cb");
     ESP_RETURN_ON_ERROR(esp_a2d_sink_init(), TAG, "a2dp sink");
     audio_out_set_volume(s_volume);
     s_profile_up = true;
@@ -938,6 +1271,7 @@ esp_err_t a2dp_sink_stop(void)
     if (!s_profile_up) return ESP_OK;
     s_profile_up = false;
     s_enabled = false;
+    a2dp_postproc_stop();
     if (s_connected) (void)esp_a2d_sink_disconnect(s_peer);
     (void)esp_timer_stop(s_nudge_timer);
     (void)esp_timer_stop(s_poll_timer);

@@ -2,8 +2,8 @@ build/
 build-host/
 sdkconfig
 sdkconfig.old
+.cache/
 .pytest_cache/
 managed_components/
 *.log
 .worktrees/
-build_wrover/

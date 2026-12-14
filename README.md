@@ -1,12 +1,18 @@
-# jradio-bt
+# jradio-bt_aac
 
 *Read this in [English](README.en.md).*
 
+AAC-вариант jradio-bt: то же устройство, но кодек A2DP — AAC, SBC —
+запасной, на случай, если телефон не согласит его. Стек в 5.5.x принимает
+только SBC-эндпоинты, поэтому проект собирается на ESP-IDF 6.1, а
+энкодер/декодер — внешний компонент `espressif/esp_audio_codec`, его
+ставит компонент-менеджер сам.
+
 Bluetooth-модуль для [jRadio](https://github.com/jmper-ha/jradio). У ESP32-S3,
 на котором работает jRadio, нет классического Bluetooth — только BLE, а звук
-(A2DP) ходит по классическому. Поэтому Bluetooth здесь — второй ESP32,
-обычный WROOM-32 с этой прошивкой. Он сидит на той же шине I2S, что и ЦАП
-jRadio, и слушается его по UART.
+(A2DP) ходит по классическому. Поэтому Bluetooth здесь — второй ESP32, модуль
+WROVER с этой прошивкой, на борту у него 4 МБ PSRAM. Он сидит на той же шине
+I2S, что и ЦАП jRadio, и слушается его по UART.
 
 Умеет в обе стороны:
 
@@ -23,20 +29,19 @@ jRadio, и слушается его по UART.
 
 ## Провода
 
-| Модуль (WROOM-32) | jRadio (ESP32-S3) | Что |
+| Модуль (WROVER) | jRadio (ESP32-S3) | Что |
 |---|---|---|
-| GPIO 17 (TX) | GPIO 14 | UART 921600 8N1 |
-| GPIO 16 (RX) | GPIO 13 | |
+| GPIO 32 (TX) | GPIO 14 | UART 921600 8N1 |
+| GPIO 33 (RX) | GPIO 13 | |
 | GPIO 26 | GPIO 18 (BCLK) | общая шина I2S, через 33–47 Ом с каждой стороны |
-| GPIO 25 | GPIO 17 (LRCK) | |
-| GPIO 22 | GPIO 16 (DOUT) | линия данных I2S, от того же вывода S3 — в DIN ЦАПа. Без GPIO 23 нужна всегда (звук телефона на ЦАП), с GPIO 23 — только для передачи на колонку |
+| GPIO 27 | GPIO 17 (LRCK) | |
+| GPIO 25 | GPIO 16 (DOUT) | линия данных I2S, от того же вывода S3 — в DIN ЦАПа. Без GPIO 23 нужна всегда (звук телефона на ЦАП), с GPIO 23 — только для передачи на колонку |
 | GPIO 23 | любой свободный вывод, `bt_din` | по желанию: звук телефона через S3, через 33–47 Ом; прошивка 1.2.0 |
 | GND | GND | |
 
-**На модуле WROVER** ножки 16 и 17 заняты памятью PSRAM, поэтому UART к jRadio
-переезжает: TX модуля — GPIO 32, RX — GPIO 33 (к хосту идут так же, TX в RX).
-Шина I2S та же. На странице прошивки для этого есть переключатель WROOM/WROVER;
-сборка из исходников — с `sdkconfig.wrover`, см. ниже.
+UART на 32/33, а не на 16/17, потому что на WROVER ножки 16 и 17 заняты
+памятью PSRAM; шина I2S та же, что у любого модуля. PSRAM модуля (4 МБ) держит
+кольцевые буферы звука и обложку — см. «Как устроено».
 
 Пины меняются в `idf.py menuconfig` → **jradio-bt**. Модуль никогда не берёт
 шину сам: три ножки I2S — входы, пока хост не пришлёт `SET_MODE sink`, а хост
@@ -51,18 +56,15 @@ jRadio, и слушается его по UART.
 
 ## Прошивка
 
-**Из браузера, без ESP-IDF:** [jmper-ha.github.io/jradio-bt](https://jmper-ha.github.io/jradio-bt/) —
-выбрать модуль (WROOM или WROVER), подключить его по USB, нажать «Прошить»,
-выбрать порт. Chrome или Edge на компьютере; страница на русском и английском.
-Страница собирается автоматически из тега `v*` и из каждого push в `main`
-(`.github/workflows/pages.yml`): обе прошивки компилируются в образе ESP-IDF
-5.5.5, их `.bin` и манифест публикуются на GitHub Pages; прошивает esptool-js
-прямо в браузере.
+Веб-прошиватель [jmper-ha.github.io/jradio-bt](https://jmper-ha.github.io/jradio-bt/)
+раздаёт исходную прошивку jradio-bt (SBC) — этот вариант только из
+исходников, ниже.
 
-**Из исходников:** одна сборка на все платы с WROOM и одна на WROVER — экрана
-у модуля нет. Нужен ESP-IDF
-5.5.x, тот же, что у jRadio; как его поставить — в
-[инструкции jRadio](https://github.com/jmper-ha/jradio/blob/main/doc/toolchain.md).
+**Из исходников:** одна сборка — модуль это WROVER, экрана у него нет. Нужен
+ESP-IDF 6.1 (не тот, что у jRadio: стек в 5.5.x не принимает
+AAC-эндпоинты). Кодек — внешний компонент
+`espressif/esp_audio_codec` из `main/idf_component.yml`, ставится
+компонент-менеджером при сборке.
 
 В VS Code с расширением ESP-IDF: открыть папку, Terminal → Run Task… →
 **ESP-IDF: Flash** (или «Build, Flash & Monitor»). Задачи зовут те же обёртки,
@@ -78,17 +80,8 @@ idf.py build
 idf.py -p /dev/ttyUSB0 flash monitor    # порт USB-консоли модуля
 ```
 
-Для WROVER — отдельная папка сборки, `sdkconfig.wrover` поверх настроек по
-умолчанию переносит UART на 32/33:
-
-```bash
-idf.py -B build_wrover -D SDKCONFIG=build_wrover/sdkconfig \
-       -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.wrover" build
-idf.py -B build_wrover -p /dev/ttyUSB0 flash monitor
-```
-
 Версия — в `main/version.h` и в теге git того же номера; точный коммит модуль
-печатает при старте (`jradio-bt 1.0.0 (v1.0.0), protocol 1`), а хост показывает
+печатает при старте (`jradio-bt 2.1.0 (v2.1.0), protocol 2`), а хост показывает
 номер на странице «Об устройстве».
 
 ## Как устроено
@@ -100,13 +93,20 @@ idf.py -B build_wrover -p /dev/ttyUSB0 flash monitor
 - `components/jbt_link/` — приёмная задача UART, отправка, зеркало лога
   (всё, что модуль пишет в свою консоль, хост видит как `bt_link: bt: …`).
 - `components/bt_stack/` — контроллер и Bluedroid, имя устройства.
-- `components/a2dp_sink/` — приём: A2DP, AVRCP-метаданные, обложка по BIP,
-  громкость; `components/audio_out/` — ведущий I2S с кольцевым буфером.
-- `components/a2dp_source/` — передача: поиск, подключение, AVRCP в обе
-  стороны (громкость колонке, кнопки от неё); `components/audio_in/` —
-  ведомый I2S с пересчётом любой частоты хоста в 44,1 кГц.
+- `components/a2dp_sink/` — приём: A2DP (AAC + SBC), AVRCP-метаданные,
+  обложка по BIP, громкость; `components/audio_out/` — ведущий I2S с
+  кольцевым буфером.
+- `components/a2dp_source/` — передача: поиск, подключение, AAC-энкодер,
+  AVRCP в обе стороны (громкость колонке, кнопки от неё). Заявляет только
+  44,1 кГц: `audio_in` всегда кидает 44,1, а объявить 48 нельзя — телефон
+  проиграл бы 44,1-PCM со скоростью 48 (высота и темп не те). `components/audio_in/` — ведомый I2S с
+  пересчётом любой частоты хоста в 44,1 кГц.
 - `main/` — диспетчер сообщений и смена ролей (Bluedroid умеет одну за раз),
   память телефона и колонки в NVS.
+
+Кольцевые буферы звука (`audio_out`, `audio_in`) и обложка (`a2dp_sink`) живут
+в PSRAM модуля. На WROOM, у которого её нет, внутренняя память держала их в
+32 КБ; теперь, в PSRAM, они больше — см. комментарии в этих файлах.
 
 Bluedroid и его ловушки, на которые ушло больше всего времени, описаны в
 комментариях там, где они сработали — в `a2dp_source.c` (фильтр кнопок,
@@ -115,10 +115,10 @@ Bluedroid и его ловушки, на которые ушло больше в
 
 ## Проверка без S3
 
-USB-UART на пины 16/17 (не USB-консоль модуля), телефон под рукой, `pyserial`:
+USB-UART на пины 32/33 (не USB-консоль модуля), телефон под рукой, `pyserial`:
 
 ```bash
-tools/jbt.py -p /dev/ttyUSB1 ping          # PONG protocol=1 firmware=1.0.0
+tools/jbt.py -p /dev/ttyUSB1 ping          # PONG protocol=2 firmware=2.1.0
 tools/jbt.py -p /dev/ttyUSB1 mode sink     # MODE_ACK mode=sink result=ok
 tools/jbt.py -p /dev/ttyUSB1 pairing on    # телефон видит модуль
 tools/jbt.py -p /dev/ttyUSB1 monitor       # STATUS, TRACK, POSITION, VOLUME…
@@ -127,7 +127,7 @@ tools/jbt.py -p /dev/ttyUSB1 scan          # колонки вокруг
 tools/jbt.py -p /dev/ttyUSB1 connect AA:BB:CC:DD:EE:FF
 ```
 
-В режиме `sink` звук уже идёт на пины 25/26/22 — можно подцепить любой
+В режиме `sink` звук уже идёт на пины 27/26/25 — можно подцепить любой
 I2S-ЦАП. `tools/jbt.py` — второй, независимый разбор протокола; он и прошивка
 привязаны к одному тестовому вектору.
 

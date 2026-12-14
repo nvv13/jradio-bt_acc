@@ -8,7 +8,7 @@
  * bytes. The host says what rate it is clocking (I2S_FORMAT), and the A2DP
  * source wants 44.1 kHz stereo and nothing else (Bluedroid's feeding format
  * is fixed), so the samples are resampled here whenever the two differ - a
- * linear interpolation, which is enough for a radio and costs the WROOM a
+ * linear interpolation, which is enough for a radio and costs the module a
  * few percent.
  *
  * Between the reader and the encoder sits a ring: the encoder asks for PCM

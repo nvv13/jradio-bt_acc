@@ -5,6 +5,7 @@
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -16,10 +17,11 @@
 static const char *TAG = "audio_in";
 
 #define AUDIO_IN_RATE 44100U
-/* ~185 ms of 44.1 kHz stereo between the bus and the encoder. The encoder
- * reads in bursts a few tens of milliseconds apart; the DMA delivers 5 ms
- * blocks. Internal RAM, so kept modest. */
-#define AUDIO_IN_RING (32U * 1024U)
+/* About 0.7 s of 44.1 kHz stereo between the bus and the encoder, in the
+ * WROVER's PSRAM. The encoder reads in bursts a few tens of milliseconds
+ * apart; the DMA delivers 5 ms blocks. Internal RAM kept this modest at
+ * 32 KB; the PSRAM lets it hold a long encoder stall. */
+#define AUDIO_IN_RING (128U * 1024U)
 /* One DMA block read at a time: 256 frames at 16-bit stereo. */
 #define AUDIO_IN_BLOCK_FRAMES 256U
 #define AUDIO_IN_BLOCK_BYTES (AUDIO_IN_BLOCK_FRAMES * 4U)
@@ -125,7 +127,8 @@ esp_err_t audio_in_open(void)
     esp_err_t err = ESP_OK;
     if (!s_open) {
         if (s_ring == NULL) {
-            s_ring = xRingbufferCreate(AUDIO_IN_RING, RINGBUF_TYPE_BYTEBUF);
+            s_ring = xRingbufferCreateWithCaps(AUDIO_IN_RING, RINGBUF_TYPE_BYTEBUF,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (s_ring == NULL) err = ESP_ERR_NO_MEM;
         }
         if (err == ESP_OK) {

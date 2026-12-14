@@ -7,11 +7,11 @@ menu "jradio-bt"
 
     config JBT_UART_TX_GPIO
         int "UART TX GPIO (to the host's RX)"
-        default 17
+        default 32
 
     config JBT_UART_RX_GPIO
         int "UART RX GPIO (from the host's TX)"
-        default 16
+        default 33
 
     config JBT_UART_BAUD
         int "UART baud rate"
@@ -34,11 +34,11 @@ menu "jradio-bt"
 
     config JBT_I2S_LRCK_GPIO
         int "I2S LRCK (WS) GPIO"
-        default 25
+        default 27
 
     config JBT_I2S_DATA_GPIO
         int "I2S DATA GPIO"
-        default 22
+        default 25
 
     config JBT_I2S_TO_HOST_GPIO
         int "I2S data to the host GPIO"

@@ -1,12 +1,18 @@
-# jradio-bt
+# jradio-bt_aac
 
 *Читать по-русски: [README.md](README.md).*
 
+The AAC variant of jradio-bt: the same module, but the A2DP codec is AAC,
+with SBC as a fallback for phones that do not negotiate it. The 5.5.x
+stack accepts only SBC endpoints, so the project builds on ESP-IDF 6.1,
+and the encoder/decoder is the external `espressif/esp_audio_codec`
+component, fetched by the component manager itself.
+
 The Bluetooth module for [jRadio](https://github.com/jmper-ha/jradio). The
 ESP32-S3 that runs jRadio has no Bluetooth Classic - only BLE - and audio
-(A2DP) travels over Classic. So Bluetooth here is a second ESP32, a plain
-WROOM-32 with this firmware. It sits on the same I2S bus as jRadio's DAC and
-takes its orders over a UART.
+(A2DP) travels over Classic. So Bluetooth here is a second ESP32, a WROVER
+module with this firmware, with 4 MB of PSRAM on board. It sits on the same
+I2S bus as jRadio's DAC and takes its orders over a UART.
 
 Both directions:
 
@@ -23,21 +29,20 @@ how to wire it, in the [hardware notes](https://github.com/jmper-ha/jradio/blob/
 
 ## Wires
 
-| Module (WROOM-32) | jRadio (ESP32-S3) | What |
+| Module (WROVER) | jRadio (ESP32-S3) | What |
 |---|---|---|
-| GPIO 17 (TX) | GPIO 14 | UART 921600 8N1 |
-| GPIO 16 (RX) | GPIO 13 | |
+| GPIO 32 (TX) | GPIO 14 | UART 921600 8N1 |
+| GPIO 33 (RX) | GPIO 13 | |
 | GPIO 26 | GPIO 18 (BCLK) | the shared I2S bus, 33-47 ohm in series at each end |
-| GPIO 25 | GPIO 17 (LRCK) | |
-| GPIO 22 | GPIO 16 (DOUT) | the I2S data line, from the same S3 pin to the DAC's DIN. Without GPIO 23 always needed (the phone's sound to the DAC), with GPIO 23 only for sending to a speaker |
+| GPIO 27 | GPIO 17 (LRCK) | |
+| GPIO 25 | GPIO 16 (DOUT) | the I2S data line, from the same S3 pin to the DAC's DIN. Without GPIO 23 always needed (the phone's sound to the DAC), with GPIO 23 only for sending to a speaker |
 | GPIO 23 | any free pin, `bt_din` | optional: the phone's sound through the S3, through 33-47 Ω; firmware 1.2.0 |
 | GND | GND | |
 
-**On a WROVER module** pins 16 and 17 belong to the PSRAM, so the UART to
-jRadio moves: the module's TX is GPIO 32, its RX GPIO 33 (wired to the host the
-same way, TX to RX). The I2S bus is the same. The flasher page has a
-WROOM/WROVER switch for it; from source, build with `sdkconfig.wrover` - see
-below.
+The UART is on 32/33 rather than 16/17 because on the WROVER pins 16 and 17
+belong to the PSRAM; the I2S bus is the same as on any module. The module's
+PSRAM (4 MB) holds the audio ring buffers and the cover art - see "How it is
+built".
 
 Pins are changed in `idf.py menuconfig` -> **jradio-bt**. The module never
 takes the bus on its own: its three I2S pins are inputs until the host sends
@@ -53,18 +58,15 @@ stays off its channel.
 
 ## Flashing
 
-**From the browser, no ESP-IDF:** [jmper-ha.github.io/jradio-bt](https://jmper-ha.github.io/jradio-bt/) -
-pick the module (WROOM or WROVER), plug it in over USB, press the button, pick
-the port. Chrome or Edge on a computer; the page is in Russian and English. The
-page is built automatically from a `v*` tag and from every push to `main`
-(`.github/workflows/pages.yml`): both firmwares are compiled in the ESP-IDF
-5.5.5 image, and their `.bin` files with the manifest go to GitHub Pages;
-esptool-js in the browser does the flashing.
+The web flasher at [jmper-ha.github.io/jradio-bt](https://jmper-ha.github.io/jradio-bt/)
+serves the original jradio-bt firmware (SBC) - this variant is built from
+source, below.
 
-**From source:** one build for every WROOM board and one for the WROVER - the
-module has no screen.
-ESP-IDF 5.5.x, the same as jRadio's; how to install it is in
-[jRadio's guide](https://github.com/jmper-ha/jradio/blob/main/doc/toolchain.en.md).
+**From source:** one build - the module is a WROVER, and it has no screen.
+ESP-IDF 6.1 is required (not jRadio's: the 5.5.x stack does not accept AAC
+endpoints). The codec is the external
+`espressif/esp_audio_codec` component from `main/idf_component.yml`; the
+component manager fetches it at build time.
 
 In VS Code with the ESP-IDF extension: open the folder, Terminal -> Run Task...
 -> **ESP-IDF: Flash** (or "Build, Flash & Monitor"). The tasks call the same
@@ -81,17 +83,8 @@ idf.py build
 idf.py -p /dev/ttyUSB0 flash monitor    # the module's USB console port
 ```
 
-For the WROVER, a build directory of its own, with `sdkconfig.wrover` over the
-defaults moving the UART to 32/33:
-
-```bash
-idf.py -B build_wrover -D SDKCONFIG=build_wrover/sdkconfig \
-       -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.wrover" build
-idf.py -B build_wrover -p /dev/ttyUSB0 flash monitor
-```
-
 The version is in `main/version.h` and in the git tag of the same number; the
-exact commit is printed at boot (`jradio-bt 1.0.0 (v1.0.0), protocol 1`), and
+exact commit is printed at boot (`jradio-bt 2.1.0 (v2.1.0), protocol 2`), and
 the host shows the number on its About page.
 
 ## How it is built
@@ -104,13 +97,21 @@ the host shows the number on its About page.
   (whatever the module prints on its console the host sees as
   `bt_link: bt: ...`).
 - `components/bt_stack/` - the controller and Bluedroid, the device name.
-- `components/a2dp_sink/` - receiving: A2DP, AVRCP metadata, cover art over
-  BIP, volume; `components/audio_out/` - the I2S master with its ring buffer.
-- `components/a2dp_source/` - sending: scan, connect, AVRCP both ways (volume
-  to the speaker, keys from it); `components/audio_in/` - the I2S slave,
-  resampling whatever rate the host clocks to 44.1 kHz.
+- `components/a2dp_sink/` - receiving: A2DP (AAC + SBC), AVRCP metadata,
+  cover art over BIP, volume; `components/audio_out/` - the I2S master with
+  its ring buffer.
+- `components/a2dp_source/` - sending: scan, connect, the AAC encoder, AVRCP
+  both ways (volume to the speaker, keys from it). It advertises 44.1 kHz
+  only: `audio_in` always feeds 44.1, and advertising 48 kHz is off the
+  table - the phone would play 44.1 kHz PCM as 48 kHz. `components/audio_in/`
+  - the I2S slave, resampling whatever rate the host clocks to 44.1 kHz.
 - `main/` - the message dispatcher and the role switch (Bluedroid does one
   at a time), the phone and the speaker remembered in NVS.
+
+The audio ring buffers (`audio_out`, `audio_in`) and the cover art
+(`a2dp_sink`) live in the module's PSRAM. On a WROOM, which has none, internal
+RAM held them to 32 KB; in the WROVER's PSRAM they are larger - see the
+comments in those files.
 
 Bluedroid's traps, which took the most time, are explained in comments where
 they bit - `a2dp_source.c` (the key filter that rejects the whole set over
@@ -119,11 +120,11 @@ role switch).
 
 ## Trying it without the S3
 
-A USB-UART on pins 16/17 (not the module's USB console), a phone at hand,
+A USB-UART on pins 32/33 (not the module's USB console), a phone at hand,
 `pyserial`:
 
 ```bash
-tools/jbt.py -p /dev/ttyUSB1 ping          # PONG protocol=1 firmware=1.0.0
+tools/jbt.py -p /dev/ttyUSB1 ping          # PONG protocol=2 firmware=2.1.0
 tools/jbt.py -p /dev/ttyUSB1 mode sink     # MODE_ACK mode=sink result=ok
 tools/jbt.py -p /dev/ttyUSB1 pairing on    # the phone sees the module
 tools/jbt.py -p /dev/ttyUSB1 monitor       # STATUS, TRACK, POSITION, VOLUME...
@@ -132,7 +133,7 @@ tools/jbt.py -p /dev/ttyUSB1 scan          # speakers around
 tools/jbt.py -p /dev/ttyUSB1 connect AA:BB:CC:DD:EE:FF
 ```
 
-In `sink` mode the sound is already on pins 25/26/22 - any I2S DAC can be
+In `sink` mode the sound is already on pins 27/26/25 - any I2S DAC can be
 attached. `tools/jbt.py` is a second, independent implementation of the
 protocol; it and the firmware are pinned to one test vector.
 
