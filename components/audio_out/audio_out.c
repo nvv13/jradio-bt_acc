@@ -67,10 +67,11 @@ static atomic_uint s_dropped_bytes;
 #define AUDIO_REPORT_MS 1000U
 /* Under the follower's 32-bit slots a chunk goes out as twice its bytes. */
 static int32_t s_wide[AUDIO_CHUNK / 2U];
-/* A write has to give up on a host that stopped clocking: a channel cannot be
+/* A write has to give up on a bus that stopped clocking: a channel cannot be
  * disabled under a write in progress, so an unlimited one would hang the mode
- * change waiting for this task. */
-#define AUDIO_FOLLOW_WRITE_MS 200U
+ * change waiting for this task. The same goes for a bus this module clocks -
+ * it stops too, when the link it is on goes to sleep under it. */
+#define AUDIO_WRITE_MS 200U
 
 /* The level the host's meter reads while a phone plays: while the phone has
  * the bus no PCM passes the host, so the module measures what it clocks out
@@ -153,12 +154,20 @@ static void audio_out_send(const uint8_t *chunk, size_t length)
 {
     size_t written = 0U;
     if (!s_follow) {
-        (void)i2s_channel_write(s_channel, chunk, length, &written, portMAX_DELAY);
+        /* Bounded, like the follower's below: a write that cannot finish must
+         * not hold this task. The bus stops clocking on a pause that outlasts
+         * the link's sleep - the controller's own ssr event, a sniff it wakes
+         * from - and an unbounded write would sit here until the bus came
+         * back, the ring filling behind it. The chunk is dropped; the ring
+         * refills from the frames after it, and the gap is milliseconds of
+         * silence. */
+        (void)i2s_channel_write(s_channel, chunk, length, &written,
+                                pdMS_TO_TICKS(AUDIO_WRITE_MS));
         return;
     }
     if (s_follow_slot_bits != 32U) {
         (void)i2s_channel_write(s_channel, chunk, length, &written,
-                                pdMS_TO_TICKS(AUDIO_FOLLOW_WRITE_MS));
+                                pdMS_TO_TICKS(AUDIO_WRITE_MS));
         return;
     }
     const size_t samples = length / 2U;
@@ -166,7 +175,7 @@ static void audio_out_send(const uint8_t *chunk, size_t length)
         s_wide[i] = (int32_t)((const int16_t *)chunk)[i] << 16;
     }
     (void)i2s_channel_write(s_channel, s_wide, samples * sizeof(int32_t), &written,
-                            pdMS_TO_TICKS(AUDIO_FOLLOW_WRITE_MS));
+                            pdMS_TO_TICKS(AUDIO_WRITE_MS));
 }
 
 /* At most once a second, and only when a count moved since the last time. */
@@ -184,6 +193,39 @@ static void audio_out_report(void)
     reported_dropped = dropped;
     ESP_LOGW(TAG, "ring ran dry %u times, %u bytes refused when full", (unsigned)s_dry_count,
              dropped);
+}
+
+/* Said from here and not from the Bluetooth task that fills the ring, and not
+ * only when a count moved: the ring is where the whole path meets, and a
+ * stream that claims to be running with the ring empty is what a silent DAC
+ * under a "playing" icon looks like from the inside. Nothing here changes -
+ * it only says what the ring sees, and how long it has seen it. The empty
+ * spell is tracked from the moment the ring goes empty, so what is said is
+ * how long the silence really has been, and a ring that has data at the
+ * check is not said at all. */
+#define AUDIO_SILENT_REPORT_MS 5000U
+
+static void audio_out_watchdog(void)
+{
+    static uint32_t reported_ms;
+    static uint32_t empty_since_ms; /* when the ring went empty; 0 = not empty */
+    const uint32_t now = esp_log_timestamp();
+    if (s_ring == NULL) return;
+    const size_t used = AUDIO_RING_SIZE - xRingbufferGetCurFreeSize(s_ring);
+    if (used > 0U) {
+        empty_since_ms = 0U;
+    } else if (empty_since_ms == 0U) {
+        empty_since_ms = now;
+    }
+    /* Only while the bus is ours and a stream says it is playing: an idle
+     * module holds an empty ring by right, and a pause empties it on purpose. */
+    if (!s_claimed || !s_streaming) return;
+    if (empty_since_ms == 0U) return;
+    if (now - empty_since_ms < AUDIO_SILENT_REPORT_MS) return;
+    if (now - reported_ms < AUDIO_SILENT_REPORT_MS) return;
+    reported_ms = now;
+    ESP_LOGW(TAG, "ring empty %u ms while playing, %u bytes refused when full",
+             (unsigned)(now - empty_since_ms), atomic_load_explicit(&s_dropped_bytes, memory_order_relaxed));
 }
 
 static void audio_out_writer_task(void *arg)
@@ -219,6 +261,7 @@ static void audio_out_writer_task(void *arg)
             continue;
         }
         audio_out_report();
+        audio_out_watchdog();
         /* Measured only when it is going to the DAC, and before the gain. A
          * host that takes the samples has its own meter and its own volume. */
         if (!s_follow) {

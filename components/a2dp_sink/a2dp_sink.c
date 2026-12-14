@@ -615,6 +615,11 @@ void a2dp_sink_retell(void)
 #define A2DP_RAW_Q_DEPTH 24
 #define A2DP_DEC_TASK_STACK 4096
 #define A2DP_DEC_TASK_PRIO (tskIDLE_PRIORITY + 5)
+/* How long a start waits for a decode task a stop has already sent on its way
+ * out, before making a new one anyway. The task of a running stream is not
+ * waited for: a start reuses it (see a2dp_postproc_start). Generous because
+ * the out-going task frees what it holds at its own pace. */
+#define A2DP_DEC_WAIT_MS 5000U
 
 static QueueHandle_t s_raw_q;
 static TaskHandle_t s_dec_task;
@@ -622,6 +627,12 @@ static SemaphoreHandle_t s_raw_mux;
 static bool s_raw_started;
 static esp_audio_dec_handle_t s_dec_hdl;
 static bool s_dec_opened;
+/* Whether this connection ever named a codec. The stack says so on a
+ * successful SET_CONFIG or RECONFIGURE and on nothing else, so a stream that
+ * starts with this still false is one the phone reconfigured past, or one
+ * that never said: either way there is no decoder to open, and the frames
+ * are dropped without a word (2026-12, a pause of over a minute). */
+static bool s_cfg_seen;
 
 static uint32_t a2dp_mcc_get_sample_rate(const esp_a2d_mcc_t *mcc)
 {
@@ -735,6 +746,13 @@ static void a2dp_raw_audio_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+    /* Frames that arrived with no decoder to take them. Counted and said once,
+     * not per buffer: the queue is drained at a few hundred a second, and a
+     * stream running with nothing to decode into is a silence that would
+     * otherwise be invisible - the frames are dropped above, before
+     * audio_out_write, so the ring's own counters never see them. */
+    uint32_t undecoded = 0U;
+    bool undecoded_told = false;
 
     for (;;) {
         xQueueReceive(s_raw_q, &audio_buf, portMAX_DELAY);
@@ -747,7 +765,15 @@ static void a2dp_raw_audio_task(void *arg)
             esp_a2d_audio_buff_free(audio_buf);
             continue;
         }
-        if (s_dec_opened) {
+        if (!s_dec_opened) {
+            ++undecoded;
+            if (!undecoded_told) {
+                undecoded_told = true;
+                ESP_LOGW(TAG, "frames arriving with no decoder open (%u so far)",
+                         (unsigned)undecoded);
+            }
+        } else {
+            undecoded_told = false;
             esp_audio_dec_in_raw_t in_raw = {.buffer = audio_buf->data, .len = audio_buf->data_len};
             esp_audio_dec_out_frame_t out_frame = {.buffer = out_buf, .len = max_out_size};
 
@@ -790,13 +816,48 @@ static void a2dp_postproc_start(void)
         s_raw_mux = xSemaphoreCreateMutex();
         if (s_raw_mux == NULL) return;
     }
-    if (xSemaphoreTake(s_raw_mux, portMAX_DELAY) != pdTRUE) return;
-    /* A previous stop's task, still on its way out, must be gone: it writes
-     * the handle clear, and the new one would overwrite it. */
-    for (int i = 0; i < 50 && s_dec_task != NULL; ++i) vTaskDelay(pdMS_TO_TICKS(10));
+    /* A task already up belongs to this stream. The suspend leaves it waiting
+     * on the queue - the sentinel that ends it comes from the stop alone -
+     * and the resume, the phone keeping the codec it negotiated and the stack
+     * naming it again on nothing but a SET_CONFIG, finds it there. A start
+     * that made a new one instead would wait the old out first, and the old
+     * one never leaves on its own: that is the start that found the task
+     * "still out" for the whole pause and then left the stream with no task
+     * at all (2026-12). */
+    if (s_raw_started && s_dec_task != NULL) return;
+    /* No task up: what the last attempt left is cleared, any task a stop has
+     * sent on its way out is waited out - without the lock, the out-going task
+     * takes it to free a frame's buffers - and a new one is made. The wait is
+     * counted and said, so a log says whether a task never leaves or merely
+     * leaves late. */
+    uint32_t waited_ms = 0U;
+    for (; waited_ms < A2DP_DEC_WAIT_MS && s_dec_task != NULL; waited_ms += 10U) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
     if (s_dec_task != NULL) {
+        ESP_LOGE(TAG, "the old decode task has been out %u ms and is still going",
+                 (unsigned)waited_ms);
+    }
+    if (xSemaphoreTake(s_raw_mux, portMAX_DELAY) != pdTRUE) return;
+    /* And it is gone now, or the state says so: what was left of the last
+     * attempt is dropped, so this one starts from a queue nothing reads and
+     * no task that would fill it. A queue a task still reads from is not
+     * deleted under it - that task would wait on freed memory. */
+    if (s_raw_q != NULL && s_dec_task == NULL) {
+        esp_a2d_audio_buff_t *audio_buf;
+        while (xQueueReceive(s_raw_q, &audio_buf, 0) == pdTRUE) {
+            esp_a2d_audio_buff_free(audio_buf);
+        }
+        vQueueDelete(s_raw_q);
+        s_raw_q = NULL;
+    }
+    s_raw_started = false;
+    if (s_dec_task != NULL) {
+        /* Outlived the wait: it will clear the handle when it goes, and
+         * starting under it would have two tasks writing one handle, so this
+         * start is left for the next. */
         xSemaphoreGive(s_raw_mux);
-        ESP_LOGE(TAG, "the old decode task is still out");
+        ESP_LOGE(TAG, "the old decode task is still out; the stream starts without one");
         return;
     }
     if (s_raw_started) {
@@ -810,6 +871,7 @@ static void a2dp_postproc_start(void)
         if (s_raw_q != NULL) vQueueDelete(s_raw_q);
         s_raw_q = NULL;
         s_dec_task = NULL;
+        s_raw_started = false;
         xSemaphoreGive(s_raw_mux);
         ESP_LOGE(TAG, "the decode task would not start");
         return;
@@ -829,7 +891,11 @@ static void a2dp_postproc_flush(void)
             esp_a2d_audio_buff_free(audio_buf);
         }
     }
-    a2dp_decoder_close();
+    /* The decoder stays open across the pause: the phone resumes with the
+     * codec it already negotiated, and the stack says so again on nothing but
+     * a SET_CONFIG, so closing it here left the stream that came back started
+     * and playing into a decoder that would never be opened again (2026-12).
+     * It is closed with the stream, by the stop. */
     xSemaphoreGive(s_raw_mux);
 }
 
@@ -852,7 +918,9 @@ static void a2dp_postproc_stop(void)
     xSemaphoreGive(s_raw_mux);
     for (int i = 0; i < 100 && s_dec_task != NULL; ++i) vTaskDelay(pdMS_TO_TICKS(10));
     if (s_dec_task != NULL) ESP_LOGW(TAG, "the decode task is still out");
-    if (s_raw_q != NULL) {
+    /* The queue goes only once the task that reads from it is gone: deleted
+     * under a task blocked on it, that task waits on freed memory. */
+    if (s_raw_q != NULL && s_dec_task == NULL) {
         vQueueDelete(s_raw_q);
         s_raw_q = NULL;
     }
@@ -981,8 +1049,13 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
             a2dp_note_playing(false);
         } else if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
             audio_out_stream(false);
-            a2dp_postproc_flush();
+            /* The connection is gone, so the task, the queue and the decoder
+             * go with it: the stop sends the sentinel and waits the task out,
+             * and the next connection's start makes a fresh one. A flush would
+             * have left the task waiting on a queue of a stream that ended. */
+            a2dp_postproc_stop();
             a2dp_note_playing(false);
+            s_cfg_seen = false;
             memset(s_peer, 0, sizeof(s_peer));
             s_cover_channel = false;
             s_cover_offered = false;
@@ -1004,6 +1077,13 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
             a2dp_postproc_flush();
         }
         audio_out_stream(started);
+        /* A stream that starts with no codec ever named has nothing to decode
+         * into: the frames will arrive and be dropped. Said here, because
+         * nothing else in the log tells the two apart - the connection, the
+         * bus and the state all read as they should. */
+        if (started && !s_cfg_seen) {
+            ESP_LOGW(TAG, "the stream started with no codec named; nothing will decode");
+        }
         /* The memory beside it, because the audio ring is the one buffer here
          * worth growing and there is no PSRAM to grow it into: this is the
          * moment the stack has taken all it will for a playing stream. */
@@ -1043,6 +1123,7 @@ static void a2dp_callback(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
         ESP_LOGI(TAG, "codec %d, %u Hz, %u ch", mcc->type, (unsigned)rate, channels);
         if (s_listener.audio_format != NULL) s_listener.audio_format(codec, rate);
         a2dp_audio_decoder_apply_mcc(mcc);
+        s_cfg_seen = true;
         break;
     }
     case ESP_A2D_PROF_STATE_EVT:
