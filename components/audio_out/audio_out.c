@@ -232,6 +232,12 @@ static void audio_out_writer_task(void *arg)
 {
     (void)arg;
     while (true) {
+        /* At the top of the turn, where every branch passes - the prefetch
+         * wait the empty ring puts this task in, the dry, the drain - and
+         * where nothing is held out of the ring, so it reads as it is. Not
+         * after a take: the empty ring is the state this is for, and the
+         * empty ring is the branch that never takes one. */
+        audio_out_watchdog();
         if (s_flush) {
             s_flush = false;
             size_t length = 0U;
@@ -261,7 +267,6 @@ static void audio_out_writer_task(void *arg)
             continue;
         }
         audio_out_report();
-        audio_out_watchdog();
         /* Measured only when it is going to the DAC, and before the gain. A
          * host that takes the samples has its own meter and its own volume. */
         if (!s_follow) {
